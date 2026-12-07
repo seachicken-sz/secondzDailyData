@@ -905,20 +905,27 @@ async function captureEpisodesForProgram(page, program) {
 async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
   const talentUrl = normalizeUrlWithoutParams(talent.url);
 
-  await page.goto(talentUrl, {
+  const response = await page.goto(talentUrl, {
     waitUntil: 'domcontentloaded',
     timeout: 60000,
   });
+  if (!response || !response.ok() || normalizeUrlWithoutParams(page.url()) !== talentUrl) {
+    throw new Error(`Talent page request failed: ${talentUrl} / status=${response?.status()}`);
+  }
 
-  await page.waitForTimeout(2000);
-
-  const rawItems = await page.evaluate(() => {
+  // 一覧の描画を待ち、スクロールで追加表示されるカードも収集する。
+  const selector = '[class*="TalentEpisodes_container"]';
+  await page.waitForSelector(selector, { timeout: 15000 });
+  const collectedItems = new Map();
+  let stableRounds = 0;
+  let previousSignature = '';
+  for (let round = 0; round < 30; round += 1) {
+    const rawItems = await page.evaluate(() => {
     // 新UIでは配信中エピソードのみを取得。旧UIの場合は従来の抽出を維持。
-    const talentEpisodeContainer = document.querySelector('[class*="TalentEpisodes_container"]');
-    const root = talentEpisodeContainer || document;
-    const links = Array.from(
-      root.querySelectorAll('a[href*="/episodes/"]')
-    );
+    const containers = Array.from(document.querySelectorAll('[class*="TalentEpisodes_container"]'));
+    const links = Array.from(new Set(containers.flatMap(root =>
+      Array.from(root.querySelectorAll('a[href*="/episodes/"]'))
+    )));
 
     return links.map((link, index) => {
       const href = link.getAttribute('href') || '';
@@ -980,21 +987,35 @@ async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
     });
   });
 
-  const uniqueByEpisodeId = new Map();
-
-  rawItems.forEach((item) => {
-    const episodeId = extractEpisodeIdFromHref(item.href);
-
-    if (!episodeId) {
-      return;
+    for (const item of rawItems) {
+      const episodeId = extractEpisodeIdFromHref(item.href);
+      if (!episodeId) throw new Error(`Invalid talent episode URL: ${item.href}`);
+      const previous = collectedItems.get(episodeId);
+      if (!previous || (!previous.seriesHref && item.seriesHref) || (!previous.episodeTitle && item.episodeTitle)) {
+        collectedItems.set(episodeId, item);
+      }
     }
-
-    if (!uniqueByEpisodeId.has(episodeId)) {
-      uniqueByEpisodeId.set(episodeId, item);
+    const state = await page.evaluate(() => {
+      const root = document.scrollingElement || document.documentElement;
+      const containers = Array.from(document.querySelectorAll('[class*="TalentEpisodes_container"]'));
+      const more = containers.some(container => Array.from(container.querySelectorAll('button, a')).some(el =>
+        el.getClientRects().length && /^(もっと見る|さらに表示|続きを見る|すべて見る|全件表示)$/.test((el.textContent || '').trim())
+      ));
+      const loading = containers.some(container => container.querySelector('[aria-busy="true"], [role="progressbar"]'));
+      const bottom = root.scrollTop + window.innerHeight >= root.scrollHeight - 4;
+      window.scrollBy(0, Math.max(400, Math.floor(window.innerHeight * 0.8)));
+      return { bottom, more, loading, height: root.scrollHeight };
+    });
+    const signature = `${collectedItems.size}:${state.height}`;
+    stableRounds = state.bottom && !state.loading && signature === previousSignature ? stableRounds + 1 : 0;
+    previousSignature = signature;
+    if (stableRounds >= 3) {
+      // 「もっと見る」等の未展開一覧と原因不明の0件は不完全扱い。
+      return { items: Array.from(collectedItems.values()), complete: !state.more && collectedItems.size > 0 };
     }
-  });
-
-  return Array.from(uniqueByEpisodeId.values());
+    await page.waitForTimeout(1200);
+  }
+  return { items: Array.from(collectedItems.values()), complete: false };
 }
 
 /**
@@ -1006,10 +1027,13 @@ async function gotoEpisodePageWithRetry(page, episodeUrl) {
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      await page.goto(episodeUrl, {
+      const response = await page.goto(episodeUrl, {
         waitUntil: 'domcontentloaded',
         timeout: 60000,
       });
+      if (!response || !response.ok() || normalizeUrlWithoutParams(page.url()) !== normalizeUrlWithoutParams(episodeUrl)) {
+        throw new Error(`Episode page request failed: ${episodeUrl} / status=${response?.status()}`);
+      }
 
       return;
     } catch (error) {
@@ -1304,8 +1328,8 @@ const finalEpisodeUrl = canonicalEpisodeUrl || toAbsoluteTverEpisodeUrl(episodeU
 const seriesUrlFromDetail = pickFirstSeriesUrlFromDetail(detail);
 
 const seriesUrlCandidates = [
-  seriesUrlFromItem,
   seriesUrlFromDetail,
+  seriesUrlFromItem,
 ]
   .filter(Boolean);
 
@@ -1383,18 +1407,20 @@ const programId = extractProgramIdFromUrl(seriesUrl);
  * talent_masterの出演者検索URLからepisodeを取得する。
  */
 async function captureEpisodesForTalent(page, talent, programsById) {
-  const rawItems = await captureEpisodeLinksFromTalentSearchPage(page, talent);
+  const capture = await captureEpisodeLinksFromTalentSearchPage(page, talent);
+  const rawItems = capture.items;
 
-  console.log(`  raw talent episodes: ${rawItems.length}`);
+  console.log(`  raw talent episodes: ${rawItems.length}; list complete: ${capture.complete}`);
 
   const episodes = [];
-  let hasFailure = false;
+  let hasFailure = !capture.complete;
 
   for (const item of rawItems) {
     try {
       const episode = await enrichTalentSearchEpisode(page, item, talent, programsById);
 
       if (!episode) {
+        hasFailure = true;
         continue;
       }
 
@@ -1411,6 +1437,7 @@ async function captureEpisodesForTalent(page, talent, programsById) {
           talent: talent.name,
           episode,
         });
+        hasFailure = true;
         continue;
       }
 
@@ -1807,7 +1834,7 @@ async function main() {
      */
     // 出演者一覧が全件空になった場合はUI変更/取得異常の可能性があるため、
     // GAS側でゲストを一斉終了させない。
-    talentSearchCompleted = !talentSearchFailed && (talents.length === 0 || talentSearchEpisodes.length > 0);
+    talentSearchCompleted = !talentSearchFailed && talents.length > 0 && talentSearchEpisodes.length > 0;
 
     // 2. 番組ページはregular / semi_regularだけ巡回。
     // guestは出演者ページから直接取得し、番組ページを再巡回しない。
