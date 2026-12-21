@@ -903,18 +903,21 @@ async function captureEpisodesForProgram(page, program) {
  * episode_title = EpisodeListItem_subTitle
  */
 async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
-  const talentUrl = normalizeUrlWithoutParams(talent.url);
+  const baseUrl = normalizeUrlWithoutParams(talent.url);
+  const url = new URL(baseUrl);
+  url.searchParams.set('type', 'vod');
+  const talentUrl = url.toString();
 
   const response = await page.goto(talentUrl, {
     waitUntil: 'domcontentloaded',
     timeout: 60000,
   });
-  if (!response || !response.ok() || normalizeUrlWithoutParams(page.url()) !== talentUrl) {
+  if (!response || !response.ok() || normalizeUrlWithoutParams(page.url()) !== baseUrl || new URL(page.url()).searchParams.get('type') !== 'vod') {
     throw new Error(`Talent page request failed: ${talentUrl} / status=${response?.status()}`);
   }
 
   // 一覧の描画を待ち、スクロールで追加表示されるカードも収集する。
-  const selector = '[class*="TalentEpisodes_container"]';
+  const selector = '[class*="TalentAllEpisodeSection_episodeList"]';
   await page.waitForSelector(selector, { timeout: 15000 });
   const collectedItems = new Map();
   let stableRounds = 0;
@@ -922,7 +925,7 @@ async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
   for (let round = 0; round < 30; round += 1) {
     const rawItems = await page.evaluate(() => {
     // 新UIでは配信中エピソードのみを取得。旧UIの場合は従来の抽出を維持。
-    const containers = Array.from(document.querySelectorAll('[class*="TalentEpisodes_container"]'));
+    const containers = Array.from(document.querySelectorAll('[class*="TalentAllEpisodeSection_episodeList"]'));
     const links = Array.from(new Set(containers.flatMap(root =>
       Array.from(root.querySelectorAll('a[href*="/episodes/"]'))
     )));
@@ -931,6 +934,7 @@ async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
       const href = link.getAttribute('href') || '';
 
       const card =
+        link.closest('[class*="ContentPageCard_root"]') ||
         link.closest('[class*="EpisodeCard_root"]') ||
         link.closest('[class*="EpisodeListItem_container"]') ||
         link.closest('article') ||
@@ -940,6 +944,7 @@ async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
         link.parentElement;
 
         const programTitle =
+          card?.querySelector('[class*="ContentPageCard_subTitle"]')?.textContent ||
           link.querySelector('[class*="EpisodeListItem_title"]')?.textContent ||
           link.querySelector('[class*="EpisodeCard_seriesTitle"]')?.textContent ||
           link.querySelector('[class*="EpisodeCard_title"]')?.textContent ||
@@ -950,6 +955,7 @@ async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
           '';
         
         const episodeTitle =
+          card?.querySelector('[class*="ContentPageCard_title"]')?.textContent ||
           link.querySelector('[class*="EpisodeCard_subTitle"]')?.textContent ||
           link.querySelector('[class*="EpisodeListItem_subTitle"]')?.textContent ||
           link.querySelector('[class*="SubTitle_root"]')?.textContent ||
@@ -970,7 +976,7 @@ async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
         '';
 
       const subInfoTexts = Array.from(
-        card?.querySelectorAll('[class*="EpisodeListItem_subInfo"], [class*="subInfo"], [class*="SubInfo"], [class*="meta"], [class*="Meta"]') || []
+        card?.querySelectorAll('[class*="ContentPageCard_subInfoText"], [class*="EpisodeListItem_subInfo"], [class*="subInfo"], [class*="SubInfo"], [class*="meta"], [class*="Meta"]') || []
       ).map((element) => element.textContent || '');
 
       return {
@@ -997,21 +1003,28 @@ async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
     }
     const state = await page.evaluate(() => {
       const root = document.scrollingElement || document.documentElement;
-      const containers = Array.from(document.querySelectorAll('[class*="TalentEpisodes_container"]'));
+      const containers = Array.from(document.querySelectorAll('[class*="TalentAllEpisodeSection_episodeList"]'));
       const more = containers.some(container => Array.from(container.querySelectorAll('button, a')).some(el =>
         el.getClientRects().length && /^(もっと見る|さらに表示|続きを見る|すべて見る|全件表示)$/.test((el.textContent || '').trim())
       ));
       const loading = containers.some(container => container.querySelector('[aria-busy="true"], [role="progressbar"]'));
       const bottom = root.scrollTop + window.innerHeight >= root.scrollHeight - 4;
       window.scrollBy(0, Math.max(400, Math.floor(window.innerHeight * 0.8)));
-      return { bottom, more, loading, height: root.scrollHeight };
+      const countText = document.querySelector('[class*="TalentSubPageHeading_count"]')?.textContent || '';
+       const match = countText.match(/全\s*([\d,]+)\s*本/);
+       const expected = match ? Number(match[1].replace(/,/g, '')) : null;
+       const end = Boolean(document.querySelector('[class*="TalentAllEpisodes_end"]'));
+       return { bottom, more, loading, expected, end, height: root.scrollHeight };
     });
-    const signature = `${collectedItems.size}:${state.height}`;
+    const signature = `${collectedItems.size}:${state.height}:${state.expected}`;
+    if (!state.loading && !state.more && state.expected !== null && state.expected > 0 && collectedItems.size === state.expected) {
+      return { items: Array.from(collectedItems.values()), complete: true };
+    }
     stableRounds = state.bottom && !state.loading && signature === previousSignature ? stableRounds + 1 : 0;
     previousSignature = signature;
     if (stableRounds >= 3) {
       // 「もっと見る」等の未展開一覧と原因不明の0件は不完全扱い。
-      return { items: Array.from(collectedItems.values()), complete: !state.more && collectedItems.size > 0 };
+      return { items: Array.from(collectedItems.values()), complete: !state.more && state.end && collectedItems.size > 0 && (state.expected === null || collectedItems.size === state.expected) };
     }
     await page.waitForTimeout(1200);
   }
