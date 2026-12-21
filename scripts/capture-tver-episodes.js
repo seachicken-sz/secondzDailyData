@@ -912,6 +912,12 @@ async function captureTalentFavorite(page, talent) {
       const label = button.getAttribute('aria-label') || '';
       const match = label.match(/^お気に入り[、,\s]+([\d,]+(?:\.\d+)?万?)\s*(?:人)?$/);
       if (match) return match[1];
+      // 未登録時も人数は非表示の span に存在する。
+      const spans = button.querySelectorAll('[class*="FavoriteButton_swapLabel__"] > span');
+      for (const span of spans) {
+        const value = (span.textContent || '').trim();
+        if (/^\d[\d,]*(?:\.\d+)?万?$/.test(value)) return value;
+      }
     }
     return false;
   }, null, { timeout: 10000 });
