@@ -902,7 +902,28 @@ async function captureEpisodesForProgram(page, program) {
  * program_title = EpisodeListItem_title
  * episode_title = EpisodeListItem_subTitle
  */
-async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
+async function captureTalentFavorite(page, talent) {
+  const id = new URL(talent.url).pathname.match(/\/talents\/([^/]+)/)?.[1];
+  if (!id) throw new Error('Invalid talent URL');
+  const handle = await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll('[class*="TalentInfo_actions"] button[aria-label*="お気に入り"]');
+    for (const button of buttons) {
+      if (button.getAttribute('data-loading') === 'true') continue;
+      const label = button.getAttribute('aria-label') || '';
+      const match = label.match(/^お気に入り[、,\s]+([\d,]+(?:\.\d+)?万?)\s*(?:人)?$/);
+      if (match) return match[1];
+    }
+    return false;
+  }, null, { timeout: 10000 });
+  let favoriteText;
+  try { favoriteText = await handle.jsonValue(); } finally { await handle.dispose(); }
+  const number = Number(favoriteText.replace(/[,万]/g, ''));
+  const count = Math.round(number * (favoriteText.endsWith('万') ? 10000 : 1));
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid favorite count');
+  return { captured_at: new Date().toISOString(), talent_id: id, talent_name: talent.name, favorite_count: count, favorite_text: favoriteText };
+}
+
+async function captureEpisodeLinksFromTalentSearchPage(page, talent, talentFavorites) {
   const baseUrl = normalizeUrlWithoutParams(talent.url);
   const url = new URL(baseUrl);
   url.searchParams.set('type', 'vod');
@@ -914,6 +935,14 @@ async function captureEpisodeLinksFromTalentSearchPage(page, talent) {
   });
   if (!response || !response.ok() || normalizeUrlWithoutParams(page.url()) !== baseUrl || new URL(page.url()).searchParams.get('type') !== 'vod') {
     throw new Error(`Talent page request failed: ${talentUrl} / status=${response?.status()}`);
+  }
+
+  try {
+    const favorite = await captureTalentFavorite(page, talent);
+    talentFavorites.push(favorite);
+    console.log(`  talent favorite: ${favorite.favorite_text}`);
+  } catch (error) {
+    console.warn(`Failed talent favorite: ${talent.name}: ${error.message}`);
   }
 
   // 一覧の描画を待ち、スクロールで追加表示されるカードも収集する。
@@ -1419,8 +1448,8 @@ const programId = extractProgramIdFromUrl(seriesUrl);
 /**
  * talent_masterの出演者検索URLからepisodeを取得する。
  */
-async function captureEpisodesForTalent(page, talent, programsById) {
-  const capture = await captureEpisodeLinksFromTalentSearchPage(page, talent);
+async function captureEpisodesForTalent(page, talent, programsById, talentFavorites) {
+  const capture = await captureEpisodeLinksFromTalentSearchPage(page, talent, talentFavorites);
   const rawItems = capture.items;
 
   console.log(`  raw talent episodes: ${rawItems.length}; list complete: ${capture.complete}`);
@@ -1664,6 +1693,8 @@ async function postEpisodesToGas({
   programSearchCompleted,
   talentSearchCompleted,
   talentSearchEpisodes,
+  talentFavorites,
+  favoritesOnly = false,
 }) {
   const response = await fetch(GAS_WEB_APP_URL, {
     method: 'POST',
@@ -1682,6 +1713,8 @@ async function postEpisodesToGas({
 
       // GAS側で出演確認・program_masterメンテにも使用する（episode配列とは別）。
       talentSearchEpisodes,
+      talentFavorites,
+      favoritesOnly,
     }),
   });
 
@@ -1803,6 +1836,7 @@ async function main() {
 
   // 全メンバーの出演者ページで検出した配信中エピソード。
   const talentSearchEpisodes = [];
+  const talentFavorites = [];
 
   const crawledSeriesUrls = [];
   const noEpisodeSeriesUrls = [];
@@ -1823,7 +1857,7 @@ async function main() {
       try {
         console.log(`Capture talent: ${talent.name} / ${talent.url}`);
 
-        const captureResult = await captureEpisodesForTalent(page, talent, programsById);
+        const captureResult = await captureEpisodesForTalent(page, talent, programsById, talentFavorites);
         const episodes = captureResult.episodes || [];
 
         console.log(`  talent episodes: ${episodes.length}`);
@@ -1897,7 +1931,10 @@ async function main() {
     }
 
     if (programsForCrawl.length > 0 && successfulProgramCount === 0 && talentSearchEpisodes.length === 0) {
-      throw new Error('All program page captures failed. Skipping GAS POST to protect existing episode data.');
+      if (talentFavorites.length) {
+        await postEpisodesToGas({ talentFavorites, favoritesOnly: true });
+      }
+      throw new Error('All program page captures failed. Skipping episode POST to protect existing episode data.');
     }
 
     programSearchCompleted = true;
@@ -1935,8 +1972,11 @@ async function main() {
       programSearchCompleted,
       talentSearchCompleted,
       talentSearchEpisodes,
+      talentFavorites,
     });
 
+    console.log(`TalentFavorites: ${talentFavorites.length}; saved: ${result.talentFavoritesSaved ?? 'not supported'}`);
+    if (result.talentFavoritesError) console.warn(result.talentFavoritesError);
     console.log(`Total: ${result.total}`);
     console.log(`Appended: ${result.appended}`);
     console.log(`Updated: ${result.updated}`);
