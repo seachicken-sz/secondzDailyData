@@ -143,20 +143,18 @@ function getRawSampleFromText(text) {
 }
 
 async function waitForPageReady(page, url) {
-  await page.goto(url, {
+  const response = await page.goto(url, {
     waitUntil: 'domcontentloaded',
     timeout: 60000,
   });
+  const expected = new URL(url);
+  const actual = new URL(page.url());
+  if (!response || !response.ok() || actual.origin !== expected.origin ||
+      actual.pathname.replace(/\/$/, '') !== expected.pathname.replace(/\/$/, '')) {
+    throw new Error(`Page request failed: ${url} / status=${response?.status()}`);
+  }
 
-  await page
-    .waitForLoadState('networkidle', {
-      timeout: 45000,
-    })
-    .catch(() => {
-      console.warn(`[WARN] networkidle timeout: ${url}`);
-    });
-
-  await page.waitForTimeout(1500);
+  // 各取得処理で数値の描画を待つ。networkidle は待たない。
 }
 
 async function captureProgramFavorite(page, program) {
@@ -164,16 +162,24 @@ async function captureProgramFavorite(page, program) {
 
   await waitForPageReady(page, program.url);
 
-  const locator = page
-    .locator('[class*="SeriesInfo_actions"] button[aria-label*="お気に入り"] [class*="IconButton_label"]')
-    .first();
-
-  await locator.waitFor({
-    state: 'visible',
-    timeout: 30000,
-  });
-
-  const favoriteText = normalizeText(await locator.innerText());
+  const handle = await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll(
+      '[class*="SeriesInfo_actions"] button[aria-label*="お気に入り"]'
+    );
+    for (const button of buttons) {
+      if (!button.getClientRects().length || button.getAttribute('data-loading') === 'true') continue;
+      const label = button.getAttribute('aria-label') || '';
+      const match = label.match(/^お気に入り[、,\s]+([\d,]+(?:\.\d+)?万?)\s*$/);
+      if (match) return match[1];
+    }
+    return false;
+  }, null, { timeout: 30000 });
+  let favoriteText;
+  try {
+    favoriteText = normalizeText(await handle.jsonValue());
+  } finally {
+    await handle.dispose();
+  }
   const favoriteCount = parseJapaneseCountText(favoriteText);
 
   if (favoriteCount === null) {
@@ -211,9 +217,17 @@ async function captureEpisodeLike(page, episode) {
       isVisible(element) && (element.textContent || '').includes('公開期間外です。')
     );
     if (closed) return 'closed';
-    return isVisible(document.querySelector(
+    const labels = document.querySelectorAll(
+      '[class*="EpisodeSummary_actions"] button[aria-label="いいね"] [class*="PillChip_text"], ' +
       'button[aria-label="いいね登録"] [class*="IconButton_label"]'
-    )) ? 'like' : false;
+    );
+    for (const label of labels) {
+      const value = (label.textContent || '').trim();
+      if (isVisible(label) && /^[\d,]+(?:\.\d+)?万?$/.test(value)) {
+        return { likeText: value };
+      }
+    }
+    return false;
   }, null, { timeout: 30000 });
 
   let state;
@@ -240,11 +254,7 @@ async function captureEpisodeLike(page, episode) {
     };
   }
 
-  const locator = page
-    .locator('button[aria-label="いいね登録"] [class*="IconButton_label"]')
-    .first();
-
-  const likeText = normalizeText(await locator.innerText());
+  const likeText = normalizeText(state.likeText);
   const likeCount = parseJapaneseCountText(likeText);
 
   if (likeCount === null) {
