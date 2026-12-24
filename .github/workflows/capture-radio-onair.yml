@@ -1,6 +1,16 @@
 name: Capture Radio On Air
 on:
   workflow_dispatch:
+    inputs:
+      source:
+        description: 'Source (GAS specifies moonsick; official remains available for fallback)'
+        type: choice
+        options: [official, moonsick]
+        default: official
+      dry_run:
+        description: 'Moonsick: collect without writing to GAS'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -8,6 +18,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   capture:
+    if: ${{ inputs.source == 'official' }}
     name: Capture (${{ matrix.group }})
     strategy:
       fail-fast: false
@@ -34,5 +45,37 @@ jobs:
         with:
           name: radio-pending-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
           path: radio-recovery/${{ matrix.group }}/pending.json
+          if-no-files-found: ignore
+          retention-days: 3
+  moonsick:
+    if: ${{ inputs.source == 'moonsick' }}
+    name: Capture moonsick (48h)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install
+      - run: node --test tests/radio-moonsick.test.js
+      - run: npx playwright install --with-deps chromium
+      - name: Capture and sync
+        env:
+          RADIO_WEB_APP_URL: ${{ secrets.RADIO_WEB_APP_URL }}
+          RADIO_SYNC_TOKEN: ${{ secrets.RADIO_SYNC_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            node scripts/capture-radio-moonsick.js --dry-run
+          else
+            node scripts/capture-radio-moonsick.js
+          fi
+      - name: Retain pending sync data (private repositories only)
+        if: ${{ always() && github.event.repository.private == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: radio-pending-moonsick-${{ github.run_id }}-${{ github.run_attempt }}
+          path: radio-recovery/moonsick/pending.json
           if-no-files-found: ignore
           retention-days: 3
