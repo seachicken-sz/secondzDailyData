@@ -1,0 +1,11 @@
+'use strict';
+const test=require('node:test');const assert=require('node:assert/strict');
+const {queryWindow,normalizeRow,validatedPage,stationKey}=require('../scripts/radio/collectors/moonsick');
+const {makeEntries}=require('../scripts/capture-radio-moonsick');
+const w=queryWindow(new Date('2026-12-24T09:00:00Z'));
+test('48h in JST; end is minute precision',()=>{const u=new URL(w.url);assert.equal(u.searchParams.get('from'),'2026-12-22T18:00');assert.equal(u.searchParams.get('until'),'2026-12-24T18:00');assert.equal(w.end-w.start,48*3600000);});
+const base={heading:'2026/12/23 17:15（日本時間）・FM徳島',artist:'ｔｉｍｅｌｅｓｚ',song:'テスト曲',program:'テスト番組'};
+test('NFKC artist and JST timestamp',()=>{const r=normalizeRow(base,w);assert.equal(r.target_date,'2026-12-23');assert.equal(r.item.onair_at,'2026-12-23T08:15:00.000Z');assert.equal(r.item.artist_name,'timelesz');});
+test('description or other artist is not sent as a play',()=>{assert.equal(normalizeRow({...base,detail:'番組説明由来・放送枠'},w).skip,'no exact timestamp');assert.equal(normalizeRow({...base,artist:'not timelesz'},w).skip,'other artist');assert.throws(()=>normalizeRow({...base,heading:'2026/12/21 17:15（日本時間）・FM徳島'},w));});
+test('zero search results require validated filters and count',()=>{let s={countTexts:['検索結果 0件'],rows:[],next:[],stations:[{sid:'FM807',name:'FM徳島'}],form:{from:'2026-12-22T18:00',until:'2026-12-24T18:00',artist:'timelesz',station:''}};assert.equal(validatedPage(s,w),0);assert.throws(()=>validatedPage({...s,countTexts:['検索結果 2件']},w));assert.throws(()=>validatedPage({...s,form:{...s.form,artist:''}},w));});
+test('station mapping exact, deduplicates, keeps actual station/date',()=>{const r=normalizeRow(base,w);const result={stations:[{sid:'FM807',name:'FM徳島'}],records:[r,r]};const [entry]=makeEntries(result,[{station_id:'fm_tokushima',station_name:'ＦＭ徳島',radiko_sid:'FM807'}],{run_id:'test'});assert.equal(entry.station_id,'fm_tokushima');assert.equal(entry.fetched_count,2);assert.equal(entry.items.length,1);assert.equal(entry.source,'moonsick');assert.equal(stationKey('ＦＭ徳島'),stationKey('FM徳島'));});
