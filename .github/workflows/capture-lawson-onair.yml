@@ -1,0 +1,40 @@
+name: Capture Lawson On Air
+
+on:
+  workflow_dispatch:
+    inputs:
+      weeks:
+        description: 'Number of weekly articles to fetch (1-26)'
+        type: string
+        default: '4'
+      dry_run:
+        description: 'Read Lawson without writing to GAS'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capture-lawson-onair
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install
+      - run: node --test tests/lawson-onair.test.js
+      - run: npx playwright install --with-deps chromium
+      - name: Capture Lawson and sync to GAS
+        env:
+          LAWSON_WEB_APP_URL: ${{ secrets.LAWSON_WEB_APP_URL }}
+          LAWSON_SYNC_TOKEN: ${{ secrets.LAWSON_SYNC_TOKEN }}
+          LAWSON_WEEKS: ${{ inputs.weeks }}
+          LAWSON_DRY_RUN: ${{ inputs.dry_run }}
+        run: node scripts/capture-lawson-onair.js
